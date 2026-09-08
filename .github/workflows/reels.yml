@@ -25,7 +25,11 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  API: https://euginemicah.tech/career-os/api/ppptv
+  # workers.dev, not the custom domain. Cloudflare's zone protection blocks
+  # GitHub runner IPs outright with a 403 before the request ever reaches the
+  # Worker, which looked exactly like an auth failure until the status code
+  # turned out to be 403 rather than our own 401. workers.dev skips the zone.
+  API: https://eugine-career-os.euginemicah.workers.dev/career-os/api/ppptv
 
 jobs:
   encode:
