@@ -1,0 +1,110 @@
+# PPP TV Reels encoder.
+#
+# Static posts reach people who already follow the account. Reels are how
+# Instagram reaches everyone else, so a feed of stills structurally cannot
+# grow. This turns each published poster into a short vertical video.
+#
+# It exists here rather than in the Worker because Cloudflare Workers cannot
+# encode video: no ffmpeg, and the CPU limits rule it out. GitHub runners have
+# ffmpeg already, so the Worker hands out the work and publishes the result.
+#
+# The animation is deliberately ours end to end: our poster, our headline, our
+# photograph. Nothing is lifted, so there is no watermark for Instagram to
+# demote and no music licence to worry about.
+name: ppptv-reels
+
+on:
+  schedule:
+    # Twice an hour. The Worker decides what actually needs a Reel, so a run
+    # with nothing to do is a no-op rather than a wasted post.
+    - cron: "17,47 * * * *"
+  workflow_dispatch: {}
+
+concurrency:
+  group: ppptv-reels
+  cancel-in-progress: false
+
+env:
+  API: https://euginemicah.tech/career-os/api/ppptv
+
+jobs:
+  encode:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Install ffmpeg
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          ffmpeg -version | head -1
+
+      - name: Ask the newsroom what needs a Reel
+        id: queue
+        run: |
+          curl -fsS --max-time 60 -H "X-Ingest-Key: ${{ secrets.PPPTV_INGEST_KEY }}" \
+            "$API/reel-queue" -o queue.json
+          python3 - <<'EOF'
+          import json, os
+          q = json.load(open("queue.json"))
+          stories = q.get("stories", [])
+          print(f"reels_enabled={q.get('reels_enabled')}  queued={len(stories)}")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"count={len(stories)}\n")
+          json.dump(stories, open("stories.json", "w"))
+          for s in stories:
+              print(" -", s["id"], s["headline"][:60])
+          EOF
+
+      - name: Encode and hand each one back
+        if: steps.queue.outputs.count != '0'
+        run: |
+          set -euo pipefail
+          python3 -c "
+          import json
+          for s in json.load(open('stories.json')):
+              print(s['id'], s['poster_url'], sep='\t')
+          " > work.tsv
+
+          while IFS=$'\t' read -r ID POSTER; do
+            echo "=== #$ID ==="
+            curl -fsS --max-time 90 "$POSTER" -o poster.png
+            file poster.png
+
+            # 1080x1350 poster -> 1080x1920 vertical.
+            #
+            # The poster is letterboxed onto a blurred, darkened copy of itself
+            # rather than stretched, so nothing is distorted and the frame is
+            # full bleed. A slow push over seven seconds keeps it from reading
+            # as a static image, which the ranking treats very differently.
+            #
+            # A silent AAC track is deliberate: Instagram rejects a Reel with
+            # no audio stream at all.
+            ffmpeg -y -v warning \
+              -loop 1 -t 7 -i poster.png \
+              -f lavfi -t 7 -i anullsrc=channel_layout=stereo:sample_rate=44100 \
+              -filter_complex "\
+                [0:v]split=2[bg][fg];\
+                [bg]scale=1296:2304,crop=1080:1920,boxblur=30:2,eq=brightness=-0.34[bgo];\
+                [fg]scale=1080:1350,zoompan=z='min(1+0.0009*in,1.09)':d=1:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=1080x1350:fps=30[fgo];\
+                [bgo][fgo]overlay=(W-w)/2:(H-h)/2[v]" \
+              -map "[v]" -map 1:a \
+              -c:v libx264 -profile:v high -pix_fmt yuv420p -preset medium -crf 20 \
+              -c:a aac -b:a 128k -r 30 -movflags +faststart \
+              reel.mp4
+
+            ls -l reel.mp4
+            ffprobe -v error -show_entries stream=codec_name,width,height,duration \
+              -of default=noprint_wrappers=1 reel.mp4 || true
+
+            # The Worker stores it and, if reels are switched on, publishes it.
+            code=$(curl -s -o resp.json -w "%{http_code}" --max-time 300 -X POST \
+              -H "X-Ingest-Key: ${{ secrets.PPPTV_INGEST_KEY }}" \
+              -H "Content-Type: video/mp4" \
+              --data-binary @reel.mp4 \
+              "$API/reel-upload?id=$ID")
+            echo "upload HTTP $code"
+            cat resp.json; echo
+            if [ "$code" != "200" ]; then
+              echo "::warning::reel upload failed for #$ID"
+            fi
+          done < work.tsv
