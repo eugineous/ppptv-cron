@@ -71,7 +71,7 @@ jobs:
 
           while IFS=$'\t' read -r ID POSTER; do
             echo "=== #$ID ==="
-            curl -fsS --max-time 90 "$POSTER" -o poster.png
+            curl -fsS --max-time 90 "$POSTER" -o poster.png </dev/null
             file poster.png
 
             # 1080x1350 poster -> 1080x1920 vertical.
@@ -105,10 +105,12 @@ jobs:
               -H "X-Ingest-Key: ${{ secrets.PPPTV_INGEST_KEY }}" \
               -H "Content-Type: video/mp4" \
               --data-binary @reel.mp4 \
-              "$API/reel-upload?id=$ID")
+              "$API/reel-upload?id=$ID" </dev/null)
             echo "upload HTTP $code"
             cat resp.json; echo
             if [ "$code" != "200" ]; then
               echo "::warning::reel upload failed for #$ID"
             fi
           done < work.tsv
+
+          echo "encoded $(wc -l < work.tsv) reel(s)"
